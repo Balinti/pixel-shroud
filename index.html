@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Pixel Shroud - Free HTML5 Game</title>
+  <meta name="description" content="Play Pixel Shroud - Dodge shrinking neon debris as your ship contracts to survive tighter city corridors.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0a0a1a">
+  <!-- Open Graph -->
+  <meta property="og:title" content="Pixel Shroud - Free HTML5 Game">
+  <meta property="og:description" content="Flip gravity to thread neon gates as the corridor squeezes tighter. How far can you go?">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/pixel-shroud/">
+  <meta property="og:image" content="https://balinti.github.io/pixel-shroud/preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Pixel Shroud - Free HTML5 Game">
+  <meta name="twitter:description" content="Flip gravity to thread neon gates as the corridor squeezes tighter.">
+  <!-- AdSense -->
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a0a1a;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Courier New', monospace;
+    }
+    #wrap {
+      position: relative;
+      width: min(420px, 100vw);
+      height: min(750px, 100vh);
+      background: #0a0a1a;
+    }
+    canvas {
+      display: block;
+      width: 100%; height: 100%;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(function(){
+'use strict';
+
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// --- HiDPI setup ---
+let W = 420, H = 750;
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = wrap.getBoundingClientRect();
+  W = rect.width; H = rect.height;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// --- State ---
+let state = 'start';
+let score = 0;
+let best = parseInt(localStorage.getItem('ps_best') || '0', 10);
+let hue = 180;
+let shakeMag = 0;
+let shakeTimer = 0;
+let frame = 0;
+let tapFlag = false;
+
+// --- Ship ---
+const SHIP_W = 28, SHIP_H = 14;
+let ship = { x: 0, y: 0, vy: 0, gravity: 1 };
+
+// --- Corridor ---
+let ceilY = 0, floorY = 0; // absolute pixel positions
+let corridorH = 0;
+let gateCount = 0;
+let compressionTarget = 0;
+let compressionSpeed = 0;
+
+// --- Segments/Gates ---
+const SEGMENT_W = 160;
+const WALL_THICK = 30;
+let segments = []; // { x, gapTop, gapH }
+let debris = [];   // { x, y, vx, vy, r, hue, active }
+let particles = [];
+
+// --- Combo ---
+let combo = 1;
+let threadPending = false;
+let lastGateIdx = -1;
+
+// --- Config ---
+const BASE_SPEED = 2.2;
+let scrollSpeed = BASE_SPEED;
+const SHIP_X_FRAC = 0.22;
+const GRAVITY_BASE = 0.38;
+const JUMP_VY = -7.5;
+const MAX_VY = 9;
+const COMBO_STEPS = [1, 2, 3, 5];
+const THREAD_DIST = 14; // px near wall for thread bonus
+const COMPRESS_INTERVAL = 9; // gates between compressions
+const COMPRESS_AMT = 14; // px per compression (both ceil+floor move inward by half)
+const MIN_CORRIDOR_H = 120;
+
+function initGame() {
+  score = 0; hue = 180; frame = 0;
+  combo = 1; gateCount = 0; scrollSpeed = BASE_SPEED;
+  shakeMag = 0; shakeTimer = 0;
+  threadPending = false; lastGateIdx = -1;
+  particles = []; debris = [];
+
+  corridorH = H * 0.62;
+  ceilY = H * 0.19;
+  floorY = ceilY + corridorH;
+  compressionTarget = corridorH;
+  compressionSpeed = 0;
+
+  ship.x = W * SHIP_X_FRAC;
+  ship.y = ceilY + corridorH * 0.5;
+  ship.vy = 0;
+  ship.gravity = 1;
+
+  // Seed initial segments
+  segments = [];
+  let sx = W * 0.6;
+  for (let i = 0; i < 6; i++) {
+    segments.push(makeSegment(sx, corridorH));
+    sx += SEGMENT_W;
+  }
+}
+
+function makeSegment(x, corrH) {
+  const minGapH = 72;
+  const maxGapH = corrH * 0.55;
+  const gapH = Math.max(minGapH, minGapH + Math.random() * (maxGapH - minGapH));
+  const margin = 6;
+  const gapTop = ceilY + margin + Math.random() * (corrH - gapH - margin * 2);
+  return { x, gapTop, gapH, counted: false };
+}
+
+function spawnDebris(seg) {
+  const count = 2 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < count; i++) {
+    const yMin = ceilY + 6;
+    const yMax = floorY - 6;
+    const y = yMin + Math.random() * (yMax - yMin);
+    // avoid placing inside the gate gap
+    const gapBot = seg.gapTop + seg.gapH;
+    const inGap = y > seg.gapTop - 10 && y < gapBot + 10;
+    if (inGap) continue;
+    const speed = 1.2 + Math.random() * 1.8;
+    debris.push({
+      x: seg.x - SEGMENT_W * 0.3 + Math.random() * SEGMENT_W * 0.6,
+      y,
+      vx: -(speed + scrollSpeed * 0.4),
+      vy: (Math.random() - 0.5) * 0.7,
+      r: 3 + Math.random() * 4,
+      hue: (hue + 40 + Math.random() * 80) % 360,
+      active: true
+    });
+  }
+}
+
+function spawnParticles(x, y, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const s = speed * (0.5 + Math.random());
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * s,
+      vy: Math.sin(angle) * s,
+      life: 1, decay: 0.03 + Math.random() * 0.04,
+      r: 2 + Math.random() * 3,
+      color
+    });
+  }
+}
+
+function triggerShake(mag) {
+  shakeMag = mag; shakeTimer = 18;
+}
+
+function input() {
+  if (state === 'playing') {
+    ship.gravity *= -1;
+    ship.vy = ship.gravity > 0 ? Math.abs(JUMP_VY) * -1 : Math.abs(JUMP_VY);
+    // Small burst particles
+    spawnParticles(ship.x, ship.y, `hsl(${hue},100%,70%)`, 5, 3);
+  } else if (state === 'start' || state === 'gameover') {
+    initGame();
+    state = 'playing';
+  }
+}
+
+// Input binding
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); tapFlag = true; });
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); tapFlag = true; }
+});
+
+// --- Drawing helpers ---
+function drawShip(x, y, g) {
+  const col = `hsl(${hue},100%,65%)`;
+  const glow = `hsl(${hue},100%,80%)`;
+  ctx.save();
+  ctx.shadowBlur = 14;
+  ctx.shadowColor = glow;
+  ctx.strokeStyle = col;
+  ctx.lineWidth = 2.5;
+  ctx.fillStyle = `hsla(${hue},100%,50%,0.18)`;
+  // Ship body — arrow pointing right
+  const hw = SHIP_W / 2, hh = SHIP_H / 2;
+  ctx.beginPath();
+  if (g > 0) {
+    ctx.moveTo(x + hw, y);
+    ctx.lineTo(x - hw, y - hh);
+    ctx.lineTo(x - hw * 0.3, y);
+    ctx.lineTo(x - hw, y + hh);
+    ctx.closePath();
+  } else {
+    // Flipped — tip points other way visually for flavor
+    ctx.moveTo(x + hw, y);
+    ctx.lineTo(x - hw, y - hh);
+    ctx.lineTo(x - hw * 0.3, y);
+    ctx.lineTo(x - hw, y + hh);
+    ctx.closePath();
+  }
+  ctx.fill();
+  ctx.stroke();
+  // Engine glow trail
+  ctx.shadowBlur = 8;
+  ctx.strokeStyle = `hsla(${(hue+140)%360},100%,65%,0.6)`;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(x - hw, y);
+  ctx.lineTo(x - hw - 18 - Math.random() * 10, y + (g > 0 ? -1 : 1) * (Math.random() * 4));
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawWalls() {
+  // Ceiling
+  const cg = ctx.createLinearGradient(0, 0, 0, ceilY);
+  cg.addColorStop(0, `hsl(${hue},60%,6%)`);
+  cg.addColorStop(1, `hsl(${hue},80%,14%)`);
+  ctx.fillStyle = cg;
+  ctx.fillRect(0, 0, W, ceilY);
+
+  // Floor
+  const fg = ctx.createLinearGradient(0, floorY, 0, H);
+  fg.addColorStop(0, `hsl(${hue},80%,14%)`);
+  fg.addColorStop(1, `hsl(${hue},60%,6%)`);
+  ctx.fillStyle = fg;
+  ctx.fillRect(0, floorY, W, H - floorY);
+
+  // Edge glow lines
+  ctx.save();
+  ctx.shadowBlur = 10;
+  ctx.shadowColor = `hsl(${hue},100%,60%)`;
+  ctx.strokeStyle = `hsl(${hue},100%,55%)`;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(0, ceilY); ctx.lineTo(W, ceilY); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, floorY); ctx.lineTo(W, floorY); ctx.stroke();
+  ctx.restore();
+}
+
+function drawSegment(seg) {
+  const wallH = ceilY; // top wall height already drawn
+  // Gate wall columns
+  const wc = ctx.createLinearGradient(seg.x, 0, seg.x + WALL_THICK, 0);
+  wc.addColorStop(0, `hsl(${hue},60%,18%)`);
+  wc.addColorStop(1, `hsl(${hue},60%,10%)`);
+  ctx.fillStyle = wc;
+
+  // Top part of gate (from ceilY to gapTop)
+  if (seg.gapTop > ceilY) {
+    ctx.fillRect(seg.x, ceilY, WALL_THICK, seg.gapTop - ceilY);
+  }
+  // Bottom part of gate (from gapBot to floorY)
+  const gapBot = seg.gapTop + seg.gapH;
+  if (gapBot < floorY) {
+    ctx.fillRect(seg.x, gapBot, WALL_THICK, floorY - gapBot);
+  }
+
+  // Edge glow on gate
+  ctx.save();
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = `hsl(${hue},100%,55%)`;
+  ctx.strokeStyle = `hsl(${hue},100%,50%)`;
+  ctx.lineWidth = 1;
+  // Top edge of gap
+  ctx.beginPath(); ctx.moveTo(seg.x, seg.gapTop); ctx.lineTo(seg.x + WALL_THICK, seg.gapTop); ctx.stroke();
+  // Bottom edge of gap
+  ctx.beginPath(); ctx.moveTo(seg.x, gapBot); ctx.lineTo(seg.x + WALL_THICK, gapBot); ctx.stroke();
+  ctx.restore();
+}
+
+function drawDebris() {
+  for (const d of debris) {
+    if (!d.active) continue;
+    ctx.save();
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = `hsl(${d.hue},100%,65%)`;
+    ctx.fillStyle = `hsl(${d.hue},100%,60%)`;
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.shadowBlur = 6; ctx.shadowColor = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawHUD() {
+  // Score
+  ctx.save();
+  ctx.font = `bold ${Math.round(H * 0.038)}px 'Courier New', monospace`;
+  ctx.textAlign = 'center';
+  ctx.shadowBlur = 12;
+  ctx.shadowColor = `hsl(${hue},100%,70%)`;
+  ctx.fillStyle = `hsl(${hue},100%,80%)`;
+  ctx.fillText(score, W / 2, ceilY - 14);
+
+  // Combo
+  if (combo > 1) {
+    const cidx = COMBO_STEPS.indexOf(combo);
+    const cs = cidx >= 0 ? cidx : COMBO_STEPS.length - 1;
+    const cols = ['#fff','#aff','#ff0','#f80'];
+    ctx.font = `bold ${Math.round(H * 0.028)}px 'Courier New', monospace`;
+    ctx.fillStyle = cols[cs] || cols[cols.length-1];
+    ctx.shadowColor = cols[cs] || cols[cols.length-1];
+    ctx.fillText(`×${combo} COMBO`, W - 10, ceilY - 14);
+    ctx.textAlign = 'left';
+  }
+
+  // Best
+  ctx.font = `${Math.round(H * 0.022)}px 'Courier New', monospace`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = `hsla(${hue},60%,70%,0.7)`;
+  ctx.shadowBlur = 0;
+  ctx.fillText(`BEST ${best}`, 10, ceilY - 14);
+  ctx.restore();
+}
+
+function drawStart() {
+  // Dark overlay
+  ctx.fillStyle = 'rgba(5,5,20,0.82)';
+  ctx.fillRect(0, 0, W, H);
+
+  const cx = W / 2, cy = H / 2;
+  ctx.save();
+  // Title
+  ctx.textAlign = 'center';
+  ctx.font = `bold ${Math.round(H * 0.072)}px 'Courier New', monospace`;
+  ctx.shadowBlur = 24;
+  ctx.shadowColor = `hsl(${hue},100%,65%)`;
+  ctx.fillStyle = `hsl(${hue},100%,75%)`;
+  ctx.fillText('PIXEL', cx, cy - H * 0.09);
+  ctx.fillText('SHROUD', cx, cy - H * 0.015);
+
+  ctx.font = `${Math.round(H * 0.026)}px 'Courier New', monospace`;
+  ctx.fillStyle = `hsla(${hue},80%,80%,0.8)`;
+  ctx.shadowBlur = 8;
+  ctx.fillText('Flip gravity. Thread the gates.', cx, cy + H * 0.07);
+
+  // Tap prompt pulse
+  const pulse = 0.6 + 0.4 * Math.sin(frame * 0.06);
+  ctx.globalAlpha = pulse;
+  ctx.font = `bold ${Math.round(H * 0.032)}px 'Courier New', monospace`;
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = '#fff';
+  ctx.fillText('TAP TO START', cx, cy + H * 0.165);
+  ctx.restore();
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(5,5,20,0.88)';
+  ctx.fillRect(0, 0, W, H);
+
+  const cx = W / 2, cy = H / 2;
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  ctx.font = `bold ${Math.round(H * 0.052)}px 'Courier New', monospace`;
+  ctx.shadowBlur = 20;
+  ctx.shadowColor = `hsl(0,100%,60%)`;
+  ctx.fillStyle = `hsl(0,100%,65%)`;
+  ctx.fillText('GAME OVER', cx, cy - H * 0.1);
+
+  ctx.font = `bold ${Math.round(H * 0.068)}px 'Courier New', monospace`;
+  ctx.shadowColor = `hsl(${hue},100%,65%)`;
+  ctx.fillStyle = `hsl(${hue},100%,75%)`;
+  ctx.fillText(score, cx, cy + H * 0.0);
+
+  ctx.font = `${Math.round(H * 0.026)}px 'Courier New', monospace`;
+  ctx.fillStyle = `hsla(${hue},60%,70%,0.8)`;
+  ctx.shadowBlur = 0;
+  ctx.fillText(`BEST  ${best}`, cx, cy + H * 0.07);
+
+  const pulse = 0.6 + 0.4 * Math.sin(frame * 0.06);
+  ctx.globalAlpha = pulse;
+  ctx.font = `bold ${Math.round(H * 0.032)}px 'Courier New', monospace`;
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = '#fff';
+  ctx.shadowBlur = 8;
+  ctx.fillText('TAP TO RETRY', cx, cy + H * 0.175);
+  ctx.restore();
+}
+
+// --- Collision helpers ---
+function rectRect(ax, ay, aw, ah, bx, by, bw, bh) {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+function circRect(cx, cy, cr, rx, ry, rw, rh) {
+  const nx = Math.max(rx, Math.min(cx, rx + rw));
+  const ny = Math.max(ry, Math.min(cy, ry + rh));
+  const dx = cx - nx, dy = cy - ny;
+  return dx * dx + dy * dy < cr * cr;
+}
+
+// --- Update ---
+function update() {
+  frame++;
+  hue = (hue + 0.2) % 360;
+
+  // Shake
+  if (shakeTimer > 0) { shakeTimer--; if (shakeTimer === 0) shakeMag = 0; }
+
+  if (state !== 'playing') return;
+
+  // Compression easing
+  if (Math.abs(corridorH - compressionTarget) > 0.5) {
+    corridorH += (compressionTarget - corridorH) * 0.04;
+    const mid = ceilY + corridorH / 2 + (floorY - (ceilY + corridorH)) / 2;
+    // Keep midpoint roughly stable, compress symmetrically
+    const halfH = corridorH / 2;
+    const midPt = H * 0.5;
+    ceilY = midPt - halfH;
+    floorY = midPt + halfH;
+  } else {
+    corridorH = compressionTarget;
+  }
+
+  // Ship physics
+  const grav = GRAVITY_BASE * Math.abs(ship.vy < 0 ? 0.8 : 1.0);
+  ship.vy += ship.gravity * grav;
+  ship.vy = Math.max(-MAX_VY, Math.min(MAX_VY, ship.vy));
+  ship.y += ship.vy;
+
+  // Wall collision (ceiling/floor)
+  if (ship.y - SHIP_H / 2 <= ceilY) {
+    ship.y = ceilY + SHIP_H / 2;
+    die();
+    return;
+  }
+  if (ship.y + SHIP_H / 2 >= floorY) {
+    ship.y = floorY - SHIP_H / 2;
+    die();
+    return;
+  }
+
+  // Scroll
+  scrollSpeed = BASE_SPEED + gateCount * 0.018;
+  for (const seg of segments) seg.x -= scrollSpeed;
+  for (const d of debris) { d.x += d.vx; d.y += d.vy; }
+
+  // Gate scoring + thread detection
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const gapBot = seg.gapTop + seg.gapH;
+    const shipLeft = ship.x - SHIP_W / 2;
+    const shipRight = ship.x + SHIP_W / 2;
+
+    // Has ship cleared this gate?
+    if (!seg.counted && seg.x + WALL_THICK < shipLeft) {
+      seg.counted = true;
+      gateCount++;
+      lastGateIdx = i;
+
+      // Check thread bonus: was ship within THREAD_DIST of either gap edge?
+      const shipTop = ship.y - SHIP_H / 2;
+      const shipBot = ship.y + SHIP_H / 2;
+      const nearTop = Math.abs(shipTop - seg.gapTop) <= THREAD_DIST;
+      const nearBot = Math.abs(shipBot - gapBot) <= THREAD_DIST;
+      const thread = nearTop || nearBot;
+
+      let pts = 10;
+      if (thread) {
+        pts = Math.floor(pts * 1.5);
+        combo = COMBO_STEPS[Math.min(COMBO_STEPS.indexOf(combo) + 1, COMBO_STEPS.length - 1)];
+        spawnParticles(ship.x, ship.y, `hsl(60,100%,70%)`, 12, 4);
+      } else {
+        combo = 1;
+      }
+      score += pts * combo;
+
+      // Compression every N gates
+      if (gateCount % COMPRESS_INTERVAL === 0) {
+        compressionTarget = Math.max(MIN_CORRIDOR_H, corridorH - COMPRESS_AMT);
+      }
+
+      // Spawn debris near next segment
+      const next = segments[i + 1];
+      if (next) spawnDebris(next);
+    }
+
+    // Gate collision while passing through
+    if (shipRight > seg.x && shipLeft < seg.x + WALL_THICK) {
+      const shipTop = ship.y - SHIP_H / 2;
+      const shipBot = ship.y + SHIP_H / 2;
+      // Hitting the wall part above or below the gap
+      if (shipTop < seg.gapTop || shipBot > gapBot) {
+        die();
+        return;
+      }
+    }
+  }
+
+  // Debris collision
+  for (const d of debris) {
+    if (!d.active) continue;
+    if (circRect(d.x, d.y, d.r, ship.x - SHIP_W / 2, ship.y - SHIP_H / 2, SHIP_W, SHIP_H)) {
+      d.active = false;
+      spawnParticles(d.x, d.y, `hsl(${d.hue},100%,65%)`, 8, 3.5);
+      die();
+      return;
+    }
+  }
+
+  // Cull off-screen segments + debris
+  segments = segments.filter(s => s.x + WALL_THICK > -10);
+  debris = debris.filter(d => d.x > -20 && d.x < W + 20 && d.y > ceilY - 20 && d.y < floorY + 20);
+
+  // Spawn new segments
+  const lastSeg = segments[segments.length - 1];
+  if (lastSeg && lastSeg.x < W + SEGMENT_W) {
+    const newSeg = makeSegment(lastSeg.x + SEGMENT_W, corridorH);
+    segments.push(newSeg);
+  }
+
+  // Particles
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.06;
+    p.life -= p.decay;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function die() {
+  triggerShake(9);
+  spawnParticles(ship.x, ship.y, `hsl(0,100%,65%)`, 20, 5);
+  if (score > best) {
+    best = score;
+    localStorage.setItem('ps_best', best);
+  }
+  state = 'gameover';
+}
+
+// --- Draw ---
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Background gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, `hsl(${hue},30%,4%)`);
+  bg.addColorStop(1, `hsl(${(hue+60)%360},20%,6%)`);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Shake offset
+  let sx = 0, sy = 0;
+  if (shakeMag > 0) {
+    sx = (Math.random() - 0.5) * shakeMag;
+    sy = (Math.random() - 0.5) * shakeMag;
+    ctx.save();
+    ctx.translate(sx, sy);
+  }
+
+  if (state === 'start') {
+    // Draw idle corridor + ship in start
+    drawWalls();
+    for (const seg of segments) drawSegment(seg);
+    drawShip(ship.x || W * SHIP_X_FRAC, ship.y || H * 0.5, 1);
+    drawStart();
+  } else if (state === 'playing') {
+    drawWalls();
+    for (const seg of segments) drawSegment(seg);
+    drawDebris();
+    drawParticles();
+    drawShip(ship.x, ship.y, ship.gravity);
+    drawHUD();
+  } else if (state === 'gameover') {
+    drawWalls();
+    for (const seg of segments) drawSegment(seg);
+    drawDebris();
+    drawParticles();
+    drawShip(ship.x, ship.y, ship.gravity);
+    drawHUD();
+    drawGameOver();
+  }
+
+  if (shakeMag > 0) ctx.restore();
+}
+
+// --- Loop ---
+function loop() {
+  if (tapFlag) { tapFlag = false; input(); }
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// --- Init start screen ---
+(function initStart() {
+  // Place ship and seed segments for start screen display
+  corridorH = H * 0.62;
+  ceilY = H * 0.19;
+  floorY = ceilY + corridorH;
+  ship.x = W * SHIP_X_FRAC;
+  ship.y = ceilY + corridorH * 0.5;
+  segments = [];
+  let sx = W * 0.6;
+  for (let i = 0; i < 6; i++) {
+    segments.push(makeSegment(sx, corridorH));
+    sx += SEGMENT_W;
+  }
+})();
+
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
